@@ -16,7 +16,7 @@ use gpui::*;
 use gpui_component::checkbox::Checkbox;
 use gpui_component::spinner::Spinner;
 use gpui_component::{Disableable as _, IconName, Sizable as _};
-use repo::reclaim::{self, Category, PlanInput, ReclaimKind, Report, Skip, Suggestion};
+use repo::reclaim::{self, Blocker, Category, PlanInput, ReclaimKind, Report, Skip, Suggestion};
 use repo::{Cancel, DiskUsage};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -83,6 +83,39 @@ fn category_text(c: Category) -> (String, String) {
     }
 }
 
+/// A kept worktree: folder, branch, why it stays.
+pub type Kept = (PathBuf, Option<String>, Vec<Blocker>);
+
+/// Linked worktrees not offered for removal, with every reason (the main one is never offered,
+/// so it isn't listed). Sorted by path.
+pub fn kept(list: &[repo::WorktreeEntry], usage: &HashMap<PathBuf, DiskUsage>, input: &PlanInput) -> Vec<Kept> {
+    let mut out: Vec<_> = list
+        .iter()
+        .filter(|e| !e.wt.main)
+        .filter_map(|e| {
+            let why = reclaim::blockers(e, usage.get(&e.wt.path), input);
+            (!why.is_empty()).then(|| (e.wt.path.clone(), e.wt.branch.clone(), why))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+pub fn blocker_text(b: Blocker) -> String {
+    match b {
+        Blocker::Main => i18n::t!("app.reclaim.why_main"),
+        Blocker::Open => i18n::t!("app.reclaim.why_open"),
+        Blocker::Locked => i18n::t!("app.reclaim.why_locked"),
+        Blocker::Changes => i18n::t!("app.reclaim.why_changes"),
+        Blocker::Unreadable => i18n::t!("app.reclaim.why_unreadable"),
+        Blocker::Unpushed => i18n::t!("app.reclaim.why_unpushed"),
+        Blocker::NotMerged => i18n::t!("app.reclaim.why_not_merged"),
+        Blocker::ProtectedBranch => i18n::t!("app.reclaim.why_protected_branch"),
+        Blocker::ProtectedPlace => i18n::t!("app.reclaim.why_protected_place"),
+        Blocker::NotMeasured => i18n::t!("app.reclaim.why_not_measured"),
+    }
+}
+
 const KINDS: [ReclaimKind; 4] = [ReclaimKind::MergedWorktree, ReclaimKind::Incremental, ReclaimKind::StaleTarget, ReclaimKind::StaleDeps];
 
 impl RamaApp {
@@ -93,8 +126,17 @@ impl RamaApp {
         let s = crate::settings::Settings::load();
         let protected = s.protected_patterns();
         let home = repo::safety::user_home();
-        let plan = reclaim::plan(&PlanInput { entries: &list, usage: &usage, current: self.map.current.as_deref(), protected: &protected, home: home.as_deref(), now: crate::util::now(), stale_days: s.stale_days() });
+        let input = PlanInput { entries: &list, usage: &usage, current: self.map.current.as_deref(), protected: &protected, home: home.as_deref(), now: crate::util::now(), stale_days: s.stale_days() };
+        let plan = reclaim::plan(&input);
         let total = reclaim::reclaimable(&plan);
+        self.map.kept = Rc::new(kept(&list, &usage, &input));
+        if let Some(repo) = self.repo.as_ref() {
+            let shared = self.map.shared_users.keys().map(|p| (p.clone(), self.map.usage(p).map(|u| u.total))).collect();
+            let d = crate::otherwise::DiskInput { name: repo.name(), default_branch: self.map.bases.first().map(|b| b.name.clone()), plan: &plan, input: &input, shared, now: chrono::Utc::now() };
+            if let Some(r) = crate::otherwise::disk_repo(&d) {
+                crate::otherwise::publish_disk_repo(r);
+            }
+        }
         self.map.reclaim = Rc::new(plan);
         if let (Some(repo), Some(main)) = (self.repo.as_ref(), list.first()) {
             let event = s.disk_today().then(|| crate::otherwise::reclaim_event(&main.wt.path, total, chrono::Utc::now())).flatten();
@@ -211,6 +253,40 @@ impl RamaApp {
         }
     }
 
+    /// "Kept": linked worktrees that aren't removed, each with why (changes, unpushed commits…).
+    fn render_kept(&self, t: &Tokens) -> Option<AnyElement> {
+        if self.map.kept.is_empty() {
+            return None;
+        }
+        let small = |s: String| div().text_size(px(12.)).line_height(px(16.)).text_color(t.ink_muted).child(s);
+        let mut sec = div().flex().flex_col().gap(px(4.)).child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(i18n::tn!("app.reclaim.kept_title", self.map.kept.len() as i64))).child(small(i18n::t!("app.reclaim.kept_how")));
+        for (p, branch, why) in self.map.kept.iter() {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+            let reasons = why.iter().map(|b| blocker_text(*b)).collect::<Vec<_>>().join(", "); // i18n-ok: separator
+            sec = sec.child(
+                div()
+                    .ml(px(26.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_none().max_w(px(220.)).truncate().text_size(px(12.)).font_weight(FontWeight::MEDIUM).child(name))
+                    .when_some(branch.clone(), |d, b| d.child(div().flex_none().max_w(px(160.)).truncate().text_size(px(11.)).font_family(MONO).text_color(t.ink_muted).child(b)))
+                    .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(t.warn).child(reasons)),
+            );
+        }
+        Some(sec.into_any_element())
+    }
+
+    pub fn open_worktrees_in_diskmap(&mut self, repo: PathBuf, cx: &mut Context<Self>) {
+        let task = cx.background_executor().spawn(async move { crate::otherwise::open_worktrees_in_diskmap(&repo).map_err(|e| e.to_string()) });
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = task.await {
+                this.update(cx, |this, cx| this.toast(i18n::t!("app.reclaim.diskmap_failed", detail = e), cx)).ok();
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn render_reclaim(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let d = self.map.reclaim_dialog.as_ref()?;
         let close = |this: &mut RamaApp, cx: &mut Context<RamaApp>| {
@@ -268,6 +344,7 @@ impl RamaApp {
         } else if d.items.is_empty() {
             let measuring = self.map.sizes.values().any(|s| matches!(s, Size::Measuring));
             body = body.child(text(if measuring { i18n::t!("app.reclaim.none_yet") } else { i18n::t!("app.reclaim.none") }));
+            body = body.children(self.render_kept(t));
             footer_ok = None;
         } else {
             body = body.child(text(i18n::t!("app.reclaim.intro")));
@@ -336,6 +413,7 @@ impl RamaApp {
                 }
                 body = body.child(sec);
             }
+            body = body.children(self.render_kept(t));
             // cargo folders outside the repository: information only, never offered
             let shared: Vec<(PathBuf, u64, usize)> = self.map.shared_users.iter().filter_map(|(p, users)| self.map.usage(p).map(|u| (p.clone(), u.total, users.len()))).filter(|(_, b, _)| *b > 0).collect();
             if !shared.is_empty() {
@@ -359,8 +437,7 @@ impl RamaApp {
         }
         let diskmap = (self.map.diskmap && main.is_some()).then(|| {
             let m = main.clone().unwrap_or_default();
-            let scan = m.parent().map(Path::to_path_buf).unwrap_or(m);
-            ui::outline_button(t, "reclaim-diskmap").child(ui::icon(IconName::ChartPie, 14., t.ink)).child(i18n::t!("app.reclaim.open_diskmap")).on_click(cx.listener(move |this, _, _, cx| this.open_in_diskmap(scan.clone(), cx)))
+            ui::outline_button(t, "reclaim-diskmap").child(ui::icon(IconName::ChartPie, 14., t.ink)).child(i18n::t!("app.reclaim.diskmap_worktrees")).on_click(cx.listener(move |this, _, _, cx| this.open_worktrees_in_diskmap(m.clone(), cx)))
         });
         let done = d.report.is_some();
         let card = div()

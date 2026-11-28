@@ -130,6 +130,58 @@ fn removable(e: &WorktreeEntry, input: &PlanInput) -> bool {
     !e.wt.main && e.wt.locked.is_none() && input.current != Some(e.wt.path.as_path()) && is_clean(e) && nothing_unpushed(e) && !e.wt.branch.as_deref().is_some_and(|b| crate::is_protected(b, input.protected)) && !safety::removal_protected(&e.wt.path, input.home)
 }
 
+/// Why a worktree can't be removed (empty: it can), as shown next to it and handed to other
+/// apps. The same rules as the plan, so a worktree is offered exactly when this is empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Blocker {
+    Main,
+    Open,
+    Locked,
+    Changes,
+    Unreadable,
+    Unpushed,
+    NotMerged,
+    ProtectedBranch,
+    ProtectedPlace,
+    NotMeasured,
+}
+
+/// Every reason `e` stays, sorted; `usage` is its measured size, if any.
+pub fn blockers(e: &WorktreeEntry, usage: Option<&DiskUsage>, input: &PlanInput) -> Vec<Blocker> {
+    let mut out = Vec::new();
+    if e.wt.main {
+        out.push(Blocker::Main);
+    }
+    if input.current == Some(e.wt.path.as_path()) {
+        out.push(Blocker::Open);
+    }
+    if e.wt.locked.is_some() {
+        out.push(Blocker::Locked);
+    }
+    if e.wt.prunable.is_some() || e.wt.bare || e.info.status.is_none() {
+        out.push(Blocker::Unreadable);
+    } else if e.info.changed() > 0 {
+        out.push(Blocker::Changes);
+    }
+    if !(e.info.merged && e.info.vs_default().is_some_and(|(ahead, _)| ahead == 0)) {
+        out.push(Blocker::NotMerged);
+    }
+    if !(e.info.upstream.is_none() || e.info.gone || e.info.ahead == 0) {
+        out.push(Blocker::Unpushed);
+    }
+    if e.wt.branch.as_deref().is_some_and(|b| crate::is_protected(b, input.protected)) {
+        out.push(Blocker::ProtectedBranch);
+    }
+    if safety::removal_protected(&e.wt.path, input.home) {
+        out.push(Blocker::ProtectedPlace);
+    }
+    if usage.is_none_or(|u| u.partial) {
+        out.push(Blocker::NotMeasured);
+    }
+    out.sort();
+    out
+}
+
 /// `path` lies inside `root` (or is it, with `or_equal`), compared without touching the disk:
 /// no `..` or `.` components on either side.
 pub fn contained(path: &Path, root: &Path, or_equal: bool) -> bool {

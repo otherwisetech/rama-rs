@@ -105,6 +105,8 @@ pub struct MapState {
     /// What "Free up space…" would offer, from the sizes measured so far.
     pub reclaim: Rc<Vec<Suggestion>>,
     pub reclaim_dialog: Option<crate::reclaim::ReclaimDialog>,
+    /// Linked worktrees "Free up space…" doesn't remove, with why.
+    pub kept: Rc<Vec<crate::reclaim::Kept>>,
     /// Open "Free up space…" once the worktrees are loaded (a Today link asked for it).
     pub want_reclaim: bool,
     /// diskmap is installed (for "Open in diskmap").
@@ -138,6 +140,7 @@ impl Default for MapState {
             shared_users: BTreeMap::new(),
             reclaim: Rc::new(Vec::new()),
             reclaim_dialog: None,
+            kept: Rc::new(Vec::new()),
             want_reclaim: false,
             diskmap: false,
         }

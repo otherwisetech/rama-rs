@@ -1,7 +1,7 @@
 //! Disk reclaim: sizes of build folders, the cleanup plan's safety rules and order, and
 //! running it — all against throwaway folders and repositories, with a fake home folder and a
 //! fake Trash (a folder in the temp dir): never the real ones.
-use repo::reclaim::{self, Category, PlanInput, ReclaimKind, Report, Skip, Suggestion};
+use repo::reclaim::{self, Blocker, Category, PlanInput, ReclaimKind, Report, Skip, Suggestion};
 use repo::safety;
 use repo::{Cancel, DiskUsage, FileState, Repo, WorkFile, WorkStatus, Worktree, WorktreeEntry, WorktreeInfo, shell_env};
 use std::collections::HashMap;
@@ -249,6 +249,57 @@ fn plan_safety_rules() {
     // a protected branch's worktree is never removed and its branch never offered
     let release = plan.iter().find(|s| s.owner.ends_with("app-release")).unwrap();
     assert!(release.branch.is_none());
+}
+
+#[test]
+fn blockers_say_why_and_match_the_plan() {
+    let root = PathBuf::from(if cfg!(windows) { r"C:\w" } else { "/w" });
+    let p = |s: &str| root.join(s);
+    let main = entry(&p("app"), Some("main"), true);
+    let merged = entry(&p("app-done"), Some("done"), false);
+    let mut dirty = entry(&p("app-dirty"), Some("dirty"), false);
+    dirty.info.status = Some(WorkStatus { unstaged: vec![WorkFile { path: "new.txt".into(), state: FileState::Untracked }], ..Default::default() });
+    let mut unpushed = entry(&p("app-unpushed"), Some("unpushed"), false);
+    unpushed.info.upstream = Some("origin/unpushed".into());
+    unpushed.info.ahead = 2;
+    let mut ahead = entry(&p("app-ahead"), Some("ahead"), false);
+    (ahead.info.merged, ahead.info.vs) = (false, vec![("main".into(), 1, 0)]);
+    let mut locked = entry(&p("app-locked"), Some("locked"), false);
+    locked.wt.locked = Some(String::new());
+    let current = entry(&p("app-current"), Some("current"), false);
+    let release = entry(&p("app-release"), Some("release-1"), false);
+    let mut unknown = entry(&p("app-unknown"), Some("unknown"), false);
+    unknown.info.status = None;
+    let unmeasured = entry(&p("app-unmeasured"), Some("later"), false);
+    let mut both = entry(&p("app-both"), Some("both"), false);
+    both.info.status = dirty.info.status.clone();
+    (both.info.upstream, both.info.ahead) = (Some("origin/both".into()), 1);
+    let all = vec![main, merged, dirty, unpushed, ahead, locked, current, release, unknown, unmeasured, both];
+    let mut sizes: HashMap<PathBuf, DiskUsage> = all.iter().map(|e| (e.wt.path.clone(), usage(&e.wt.path, NOW - 20 * DAY))).collect();
+    sizes.remove(&p("app-unmeasured"));
+    let protected = vec!["main".to_string(), "release*".to_string()];
+    let input = PlanInput { entries: &all, usage: &sizes, current: Some(&p("app-current")), protected: &protected, home: None, now: NOW, stale_days: 14 };
+    let why = |name: &str| {
+        let e = all.iter().find(|e| e.wt.path == p(name)).unwrap();
+        reclaim::blockers(e, sizes.get(&e.wt.path), &input)
+    };
+    assert_eq!(why("app"), [Blocker::Main, Blocker::ProtectedBranch]);
+    assert!(why("app-done").is_empty());
+    assert_eq!(why("app-dirty"), [Blocker::Changes]);
+    assert_eq!(why("app-unpushed"), [Blocker::Unpushed]);
+    assert_eq!(why("app-ahead"), [Blocker::NotMerged]);
+    assert_eq!(why("app-locked"), [Blocker::Locked]);
+    assert_eq!(why("app-current"), [Blocker::Open]);
+    assert_eq!(why("app-release"), [Blocker::ProtectedBranch]);
+    assert_eq!(why("app-unknown"), [Blocker::Unreadable]);
+    assert_eq!(why("app-unmeasured"), [Blocker::NotMeasured]);
+    assert_eq!(why("app-both"), [Blocker::Changes, Blocker::Unpushed], "every reason, not just the first");
+    // a worktree is offered for removal exactly when nothing blocks it
+    let plan = reclaim::plan(&input);
+    for e in &all {
+        let offered = plan.iter().any(|s| s.kind == ReclaimKind::MergedWorktree && s.owner == e.wt.path);
+        assert_eq!(offered, why(&e.wt.path.file_name().unwrap().to_string_lossy()).is_empty(), "{:?}", e.wt.path);
+    }
 }
 
 #[test]

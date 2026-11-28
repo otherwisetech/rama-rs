@@ -5601,8 +5601,8 @@ dependencies = [
 
 [[package]]
 name = "otherwise-link"
-version = "0.2.0"
-source = "git+https://github.com/otherwisetech/otherwise-link?tag=v0.2.0#8e4cc8c298e9c5c37a7c02bc061e1c8fbee50b2f"
+version = "0.7.0"
+source = "git+https://github.com/otherwisetech/otherwise-link?tag=v0.7.0#51602ed65c3f5a6637472bc9a9621668bf1332c3"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -6163,7 +6163,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rama-app"
-version = "0.6.3"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6188,15 +6188,15 @@ dependencies = [
 
 [[package]]
 name = "rama-graph"
-version = "0.6.3"
+version = "0.7.0"
 
 [[package]]
 name = "rama-i18n"
-version = "0.6.3"
+version = "0.7.0"
 
 [[package]]
 name = "rama-repo"
-version = "0.6.3"
+version = "0.7.0"
 dependencies = [
  "gix",
  "libc",
