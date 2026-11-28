@@ -625,6 +625,7 @@ impl RamaApp {
                         .child(div().text_size(px(13.)).text_color(if free > 0 { t.accent } else { t.ink_muted }).child(i18n::t!("app.reclaim.total", size = bytes(free))))
                         .when(shared > 0, |d| d.child(div().text_size(px(12.)).text_color(t.ink_muted).child(i18n::t!("app.reclaim.shared_total", size = bytes(shared)))))
                         .child(ui::outline_button(t, "totals-reclaim").h(px(30.)).text_size(px(13.)).child(icon(IconName::HardDrive, 14., t.ink)).child(i18n::t!("app.reclaim.menu")).on_click(cx.listener(|this, _, _, cx| this.open_reclaim(cx))))
+                        .when_some(diskmap.clone().zip(list.first().map(|m| m.wt.path.clone())), |d, (_, main)| d.child(ui::outline_button(t, "totals-diskmap-wt").h(px(30.)).text_size(px(13.)).child(icon(IconName::ChartPie, 14., t.ink)).child(i18n::t!("app.reclaim.diskmap_worktrees")).on_click(cx.listener(move |this, _, _, cx| this.open_worktrees_in_diskmap(main.clone(), cx)))))
                         .when_some(diskmap, |d, scan| d.child(ui::outline_button(t, "totals-diskmap").h(px(30.)).text_size(px(13.)).child(icon(IconName::ChartPie, 14., t.ink)).child(i18n::t!("app.reclaim.open_diskmap")).on_click(cx.listener(move |this, _, _, cx| this.open_in_diskmap(scan.clone(), cx)))))
                         .child(div().pt(px(8.)).text_size(px(12.)).line_height(px(17.)).text_color(t.ink_muted).child(i18n::t!("app.map.select_hint"))),
                 )

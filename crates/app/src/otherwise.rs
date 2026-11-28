@@ -4,7 +4,7 @@
 use crate::agents::{Agent, AgentState, ErrKind, Found, Need};
 use otherwise_link::apps::{self, AppSpec, Installed, Locations};
 use otherwise_link::today::{self, Event, EventKind, Severity};
-use otherwise_link::{Link, Root};
+use otherwise_link::{Link, Root, worktrees};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -61,6 +61,17 @@ pub fn reclaim_link(repo: &Path) -> Link {
 /// `otherwise://diskmap/scan?path=…`
 pub fn diskmap_link(path: &Path) -> Link {
     Link::new("diskmap").segment("scan").param("path", path.to_string_lossy()) // i18n-ok: app id
+}
+
+/// `otherwise://diskmap/dev?repo=…`: diskmap's Developer projects with this repository's
+/// worktrees and build folders (older diskmaps open Developer projects and ignore `repo`).
+pub fn diskmap_worktrees_link(repo: &Path) -> Link {
+    Link::new("diskmap").segment("dev").param("repo", repo.to_string_lossy()) // i18n-ok: app id
+}
+
+/// Opens diskmap on this repository's worktrees and build folders.
+pub fn open_worktrees_in_diskmap(repo: &Path) -> std::io::Result<()> {
+    otherwise_link::open::open_link(&diskmap_worktrees_link(repo)).map(|_| ())
 }
 
 pub fn diskmap_installed() -> bool {
@@ -210,6 +221,115 @@ pub fn reclaim_event(repo: &Path, bytes: u64, now: chrono::DateTime<chrono::Utc>
     Some(e)
 }
 
+/// What goes into the worktrees report for one repository (SPEC §13 of otherwise-link).
+pub struct DiskInput<'a> {
+    pub name: String,
+    pub default_branch: Option<String>,
+    pub plan: &'a [repo::reclaim::Suggestion],
+    pub input: &'a repo::reclaim::PlanInput<'a>,
+    /// Cargo folders outside the repository and their measured sizes.
+    pub shared: Vec<(PathBuf, Option<u64>)>,
+    pub now: chrono::DateTime<chrono::Utc>,
+}
+
+fn cache_kind(c: repo::reclaim::Category) -> worktrees::CacheKind {
+    use repo::reclaim::Category as C;
+    use worktrees::CacheKind as K;
+    match c {
+        C::Worktree => K::Other,
+        C::Incremental => K::Incremental,
+        C::Target => K::Target,
+        C::NodeModules => K::NodeModules,
+        C::Next => K::Next,
+        C::BuildOutput => K::BuildOutput,
+        C::Gradle => K::Gradle,
+        C::DerivedData => K::DerivedData,
+    }
+}
+
+fn blocker(b: repo::reclaim::Blocker) -> worktrees::Blocker {
+    use repo::reclaim::Blocker as B;
+    use worktrees::Blocker as W;
+    match b {
+        B::Main => W::Main,
+        B::Open => W::Open,
+        B::Locked => W::Locked,
+        B::Changes => W::Changes,
+        B::Unreadable => W::Unreadable,
+        B::Unpushed => W::Unpushed,
+        B::NotMerged => W::NotMerged,
+        B::ProtectedBranch => W::ProtectedBranch,
+        B::ProtectedPlace => W::ProtectedPlace,
+        B::NotMeasured => W::NotMeasured,
+    }
+}
+
+/// One repository's entry in the worktrees report: every worktree with its size, build folders
+/// (marked when "Free up space…" offers them now) and why it can't be removed. Only paths and
+/// sizes go out: no file names inside, no commit text.
+pub fn disk_repo(d: &DiskInput) -> Option<worktrees::Repo> {
+    use repo::reclaim::{self, ReclaimKind};
+    let entries = d.input.entries;
+    let root = entries.first()?.wt.path.clone();
+    let offered: std::collections::HashSet<&Path> = d.plan.iter().filter(|s| s.kind != ReclaimKind::MergedWorktree).flat_map(|s| s.paths.iter().map(|(p, _)| p.as_path())).collect();
+    let mut wts = Vec::new();
+    for e in entries {
+        let usage = d.input.usage.get(&e.wt.path).filter(|u| !u.partial);
+        let blockers: Vec<worktrees::Blocker> = reclaim::blockers(e, usage, d.input).into_iter().map(blocker).collect();
+        let mut caches = Vec::new();
+        if let Some(u) = usage {
+            for (p, b) in u.artifacts.iter().chain(u.incremental.iter()) {
+                let kind = if u.incremental.iter().any(|(x, _)| x == p) { reclaim::Category::Incremental } else { reclaim::category(ReclaimKind::StaleDeps, p) };
+                caches.push(worktrees::Cache { path: p.clone(), kind: cache_kind(kind), bytes: *b, offered: offered.contains(p.as_path()) });
+            }
+        }
+        wts.push(worktrees::Worktree {
+            path: e.wt.path.clone(),
+            branch: e.wt.branch.clone(),
+            main: e.wt.main,
+            bytes: usage.map(|u| u.total),
+            touched: usage.map(|u| reclaim::last_touched(e, u)).filter(|t| *t > 0),
+            removable: blockers.is_empty(),
+            blockers,
+            caches,
+        });
+    }
+    let shared = d.shared.iter().filter_map(|(p, b)| Some(worktrees::Cache { path: p.clone(), kind: worktrees::CacheKind::CargoShared, bytes: (*b)?, offered: false })).collect();
+    Some(worktrees::Repo {
+        name: d.name.clone(),
+        updated_at: d.now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        default_branch: d.default_branch.clone(),
+        reclaimable: reclaim::reclaimable(d.plan),
+        link: Some(reclaim_link(&root).to_url()),
+        worktrees: wts,
+        shared,
+        root,
+    })
+}
+
+/// The last report written per repository, without its time, so an unchanged one isn't
+/// rewritten on every size measured.
+static DISK_REPORTS: Mutex<BTreeMap<PathBuf, worktrees::Repo>> = Mutex::new(BTreeMap::new());
+
+/// Write `repo` into this computer's worktrees report (in the background) when it changed.
+pub fn publish_disk_repo(repo: worktrees::Repo) {
+    let mut key = repo.clone();
+    key.updated_at.clear();
+    {
+        let mut last = DISK_REPORTS.lock().unwrap_or_else(|e| e.into_inner());
+        if last.get(&repo.root) == Some(&key) {
+            return;
+        }
+        last.insert(repo.root.clone(), key);
+    }
+    std::thread::spawn(move || {
+        static WRITE: Mutex<()> = Mutex::new(());
+        let _one = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = repo.updated_at.clone();
+        let _ = worktrees::upsert(&Root::system(), APP_ID, repo, &now);
+    });
+}
+
 /// Each window's latest events, by repository; the feed is their union.
 static FEEDS: Mutex<BTreeMap<PathBuf, Vec<Event>>> = Mutex::new(BTreeMap::new());
 /// The space-to-free entry of each repository shown in a window.
@@ -318,6 +438,50 @@ mod tests {
         assert_eq!(back.app, "diskmap");
         assert_eq!(back.get("path").map(PathBuf::from), Some(repo.clone()));
         assert_eq!(action(&back), None);
+    }
+
+    #[test]
+    fn worktrees_report_says_why_and_round_trips() {
+        use repo::reclaim::{PlanInput, plan};
+        use repo::{DiskUsage, WorkStatus, Worktree, WorktreeEntry, WorktreeInfo};
+        let now = 1_800_000_000;
+        let entry = |path: &str, branch: &str, main: bool| WorktreeEntry {
+            wt: Worktree { path: p(path), head: None, branch: Some(branch.into()), bare: false, detached: false, locked: None, prunable: None, main },
+            info: WorktreeInfo { status: Some(WorkStatus::default()), merged: true, vs: vec![("main".into(), 0, 1)], time: Some(now - 40 * 86_400), ..Default::default() },
+        };
+        let mut unpushed = entry("/w/shop-fix", "fix", false);
+        (unpushed.info.upstream, unpushed.info.ahead) = (Some("origin/fix".into()), 1);
+        let list = vec![entry("/w/shop", "main", true), entry("/w/shop-done", "done", false), unpushed];
+        let usage = |w: &str| DiskUsage { total: 1_000, files: 2, touched: now - 30 * 86_400, artifacts: vec![(p(w).join("target"), 600)], incremental: vec![(p(w).join("target").join("debug").join("incremental"), 100)], ..Default::default() };
+        let sizes: std::collections::HashMap<PathBuf, DiskUsage> = ["/w/shop", "/w/shop-done", "/w/shop-fix"].iter().map(|w| (p(w), usage(w))).collect();
+        let protected = vec!["main".to_string()];
+        let input = PlanInput { entries: &list, usage: &sizes, current: None, protected: &protected, home: None, now, stale_days: 14 };
+        let pl = plan(&input);
+        let at = chrono::DateTime::parse_from_rfc3339("2026-11-28T10:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        let d = DiskInput { name: "shop".into(), default_branch: Some("origin/main".into()), plan: &pl, input: &input, shared: vec![(p("/c/shared-target"), Some(5)), (p("/c/unmeasured"), None)], now: at };
+        let r = disk_repo(&d).unwrap();
+        assert_eq!(r.root, p("/w/shop"));
+        assert_eq!(action(&Link::parse(r.link.as_deref().unwrap()).unwrap()), Some(Action::Reclaim(p("/w/shop"))));
+        let w = |path: &str| r.worktrees.iter().find(|w| w.path == p(path)).unwrap();
+        assert!(w("/w/shop-done").removable && w("/w/shop-done").blockers.is_empty());
+        assert_eq!(w("/w/shop-fix").blockers, [worktrees::Blocker::Unpushed]);
+        assert_eq!(w("/w/shop").blockers, [worktrees::Blocker::Main, worktrees::Blocker::ProtectedBranch]);
+        // the stale target of the unpushed worktree is offered; its kinds are named
+        let fix = w("/w/shop-fix");
+        assert_eq!(fix.caches.iter().map(|c| (c.kind, c.offered)).collect::<Vec<_>>(), [(worktrees::CacheKind::Target, true), (worktrees::CacheKind::Incremental, false)]);
+        assert_eq!(fix.bytes, Some(1_000));
+        assert_eq!(r.shared.len(), 1, "unmeasured shared folders are left out");
+        assert_eq!(r.reclaimable, repo::reclaim::reclaimable(&pl));
+        // written to and read back from a temp root
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        worktrees::upsert_for(&root, APP_ID, "test-host", r.clone(), &r.updated_at, &|_: &Path| true).unwrap();
+        let back = worktrees::read_for(&root, APP_ID, "test-host").unwrap().unwrap();
+        assert_eq!(back.repos[0].worktrees.len(), 3);
+        assert_eq!(back.worktree(&p("/w/shop-fix")).unwrap().1.blockers, [worktrees::Blocker::Unpushed]);
+        let dl = diskmap_worktrees_link(&p("/w/shop"));
+        assert!(dl.to_url().starts_with("otherwise://diskmap/dev?repo="), "{}", dl.to_url());
+        assert_eq!(Link::parse(&dl.to_url()).unwrap().get("repo").map(PathBuf::from), Some(p("/w/shop")));
     }
 
     #[test]

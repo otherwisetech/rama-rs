@@ -93,7 +93,14 @@ crates/app    `rama` desktop app (GPUI + gpui-component). map.rs / map_view.rs: 
   temp dirs (`Root::at`, explicit `Locations`). The reclaim entry (repo folder name + size,
   over 10 GB) is republished when its title or expiry day changes, expires after a day, and is
   cleared on quit.
-  `<data root>/rama/worktrees.txt` (worktree paths rama listed) is read by diskmap.
+  `<data root>/rama/worktrees.txt` (worktree paths rama listed) is read by older diskmaps;
+  `<data root>/rama/worktrees/<host>.json` (otherwise-link `worktrees`, SPEC §13) carries each
+  repository's worktrees with sizes, build folders (`offered` = in the current plan) and
+  `reclaim::blockers` (why a worktree isn't removed, same rules as `plan`). Built by
+  `otherwise::disk_repo` from the plan input, written only when it changed (sizes, status), only
+  paths and sizes. "Free up space…" lists kept worktrees with their reasons. diskmap reads it,
+  links back with `otherwise://rama/reclaim?path=…`; rama opens `otherwise://diskmap/dev?repo=…`
+  ("Worktrees in diskmap"). Worktree removal stays in rama.
 - External terminals get the exact command line shown before its first run (remembered per
   terminal + command in settings); commands run through the login shell (`$SHELL -lc`).
 - Comments: sparse, only non-obvious why.
